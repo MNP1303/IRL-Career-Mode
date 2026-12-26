@@ -4,6 +4,18 @@ import { getSupabase } from "@/lib/supabase";
 
 export type AuthResult = { ok: true } | { ok: false; message: string };
 
+let signOutRequested = false;
+
+/**
+ * Whether the latest sign-out was the player's choice, as opposed to the server
+ * ending the session. Reading it resets it.
+ */
+export function takeSignOutRequest() {
+  const requested = signOutRequested;
+  signOutRequested = false;
+  return requested;
+}
+
 function requireClient() {
   const client = getSupabase();
   if (!client) throw new Error("Accounts aren't set up yet");
@@ -76,8 +88,11 @@ export function updatePassword(password: string) {
   return run(() => requireClient().auth.updateUser({ password }));
 }
 
-export function signOut() {
-  return run(() => requireClient().auth.signOut());
+export async function signOut() {
+  signOutRequested = true;
+  const result = await run(() => requireClient().auth.signOut());
+  if (!result.ok) signOutRequested = false;
+  return result;
 }
 
 /** Deletes the login and, through the database's cascade, every saved match. */
@@ -85,6 +100,7 @@ export async function deleteAccount(): Promise<AuthResult> {
   const deleted = await run(async () => requireClient().rpc("delete_account"));
   if (!deleted.ok) return deleted;
   // The login no longer exists, so only this browser's session needs clearing.
+  signOutRequested = true;
   await requireClient().auth.signOut({ scope: "local" });
   return { ok: true };
 }

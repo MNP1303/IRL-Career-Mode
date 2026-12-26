@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { authStorageKey } from "@/lib/session";
 
 /** Mirrors `supabase/migrations`. Regenerate with `supabase gen types` if it grows. */
 export interface Database {
@@ -102,6 +103,9 @@ const key =
 
 export const supabaseConfigured = Boolean(url && key);
 
+/** Where the login is kept in localStorage. */
+export const AUTH_STORAGE_KEY = url ? authStorageKey(url) : undefined;
+
 let client: SupabaseClient<Database> | null = null;
 let configError: string | null = null;
 
@@ -114,7 +118,7 @@ export function getSupabase() {
   if (!client) {
     try {
       client = createClient<Database>(url!, key!, {
-        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true, storageKey: AUTH_STORAGE_KEY },
       });
     } catch (error) {
       configError = error instanceof Error ? error.message : "Invalid Supabase settings";

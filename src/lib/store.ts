@@ -15,7 +15,9 @@ import {
   type MatchFields,
   type PlayerProfile,
 } from "@/lib/schema";
-import { getSupabase, supabaseConfigError, supabaseConfigured } from "@/lib/supabase";
+import { takeSignOutRequest } from "@/lib/auth";
+import { isUnreachable, parseStoredUser } from "@/lib/session";
+import { AUTH_STORAGE_KEY, getSupabase, supabaseConfigError, supabaseConfigured } from "@/lib/supabase";
 import {
   applyOutbox,
   diffStates,
@@ -211,13 +213,24 @@ function guestCopiedInto(userId: string, accountState: AppState | null) {
   return realMatches(guest).every((match) => known.has(match.id));
 }
 
+/** The login saved in this browser, which outlives an unreachable server. */
+const storedUser = () => (AUTH_STORAGE_KEY ? parseStoredUser(readItem(AUTH_STORAGE_KEY)) : null);
+
 function enterGuest(previousUserId?: string) {
   if (previousUserId) {
     // A career brought into the account belongs to the account now, so signing
     // out mustn't leave a copy of it showing here as if still signed in.
     if (guestCopiedInto(previousUserId, state)) removeItem(STORAGE_KEY);
-    // Signing out removes that account's cached copy from this browser.
-    removeItem(accountKey(previousUserId));
+    const unsent = Object.keys(outbox).length;
+    if (!takeSignOutRequest() && unsent) {
+      // The server ended the session, so the unsent changes exist only here.
+      toast.warning("You've been signed out", {
+        description: `Sign in again to sync ${unsent} saved ${unsent === 1 ? "change" : "changes"}.`,
+      });
+    } else {
+      // Signing out removes that account's cached copy from this browser.
+      removeItem(accountKey(previousUserId));
+    }
   }
   outbox = {};
   remoteProfileExists = false;
@@ -247,11 +260,18 @@ async function handleAuth(event: AuthChangeEvent | "INITIAL", session: Session |
   if (event === "PASSWORD_RECOVERY") setAccount({ recovering: true });
   const user = session?.user;
   if (!user) {
+    // Supabase also reports no session when an expired one can't be refreshed
+    // because the server is unreachable. The login is still saved, so stay in.
+    if (event !== "SIGNED_OUT" && storedUser()) return;
     if (account.status !== "guest" || !state) enterGuest(account.user?.id);
     return;
   }
   // Token refreshes and repeat events for the same player change nothing here.
-  if (account.user?.id === user.id && state) return;
+  if (account.user?.id === user.id && state) {
+    // A fresh token means the server is back.
+    if (event === "TOKEN_REFRESHED" && account.sync === "error") void pull();
+    return;
+  }
   enterAccount({ id: user.id, email: user.email ?? "" });
 }
 
@@ -272,7 +292,12 @@ function start() {
   void client.auth
     .getSession()
     .then(({ data }) => handleAuth("INITIAL", data.session))
-    .catch(() => enterGuest());
+    .catch(() => handleAuth("INITIAL", null));
+
+  // Refreshing an expired login can take half a minute to fail, so open the
+  // cached career now. `handleAuth` corrects this if the login is refused.
+  const remembered = storedUser();
+  if (remembered) enterAccount(remembered);
 
   window.addEventListener("online", () => void flush());
   document.addEventListener("visibilitychange", () => {
@@ -287,6 +312,9 @@ function describeError(error: unknown) {
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     return "You're offline. Changes are saved here and will sync when you reconnect.";
   }
+  if (isUnreachable(error)) {
+    return "Can't reach the server. Your career is saved here and will sync when it's back.";
+  }
   const message = error && typeof error === "object" && "message" in error ? String(error.message) : "";
   return message ? `Sync failed: ${message}` : "Sync failed. Your changes are saved here and will retry.";
 }
@@ -296,6 +324,16 @@ function scheduleRetry() {
   const delays = [5_000, 20_000, 60_000];
   retryTimer = setTimeout(() => void flush(), delays[Math.min(retryAttempt, delays.length - 1)]);
   retryAttempt += 1;
+}
+
+/**
+ * Without a session, Supabase sends requests anonymously. Row-level security
+ * can answer those with no rows, which would look like an empty career.
+ */
+async function requireSession(userId: string) {
+  const { data, error } = await getSupabase()!.auth.getSession();
+  if (error) throw error;
+  if (data.session?.user.id !== userId) throw new Error("Your session has ended. Sign in again.");
 }
 
 const PAGE = 1000;
@@ -323,6 +361,7 @@ async function pull() {
   lastPulledAt = Date.now();
   setAccount({ sync: "syncing" });
   try {
+    await requireSession(user.id);
     const [profileResult, matchRows] = await Promise.all([
       client.from("profiles").select("data").eq("user_id", user.id).limit(1),
       fetchAllMatches(user.id),
@@ -382,6 +421,7 @@ async function flush() {
   const batch = outbox;
   setAccount({ sync: "syncing" });
   try {
+    await requireSession(user.id);
     await sendBatch(user.id, batch);
     if (signedInUser()?.id !== user.id) return;
     outbox = settle(outbox, batch);
